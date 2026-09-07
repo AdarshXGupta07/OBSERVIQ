@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Optional
 
 # ═══════════════════════════════
-# TEAM SCHEMAS (Day 1 se same)
+# TEAMS
 # ═══════════════════════════════
 
 class TeamRegister(BaseModel):
@@ -34,14 +34,15 @@ class HealthResponse(BaseModel):
     database: str
 
 # ═══════════════════════════════
-# TRACE SCHEMAS (Day 2 — naya)
+# TRACES
 # ═══════════════════════════════
 
 class TraceCreate(BaseModel):
     """
-    Yeh data Doctor App bhejegi har AI call ke baad.
-    Optional fields hain kyunki sabka setup alag hota hai.
-    Koi cost track karta hai, koi nahi karta.
+    One AI call, as sent by the SDK.
+
+    Everything but `model` is optional: not every caller tracks cost or
+    tokens, and a trace with only timing is still worth recording.
     """
     model: str
     input: Optional[str] = None
@@ -53,15 +54,13 @@ class TraceCreate(BaseModel):
     status: Optional[str] = "success"
     error_message: Optional[str] = None
 
-    # Extra context — optional
+    # Optional attribution — lets the dashboard group by feature or user.
     feature_name: Optional[str] = None
     user_identifier: Optional[str] = None
 
 
 class TraceResponse(BaseModel):
-    """
-    Trace save hone ke baad yeh return hoga.
-    """
+    """A stored trace, as returned by the API."""
     id: str
     team_id: str
     model: str
@@ -79,10 +78,7 @@ class TraceResponse(BaseModel):
 
 
 class TracesListResponse(BaseModel):
-    """
-    GET /traces ka response —
-    traces ki list + total count
-    """
+    """A page of traces plus the total count, for pagination."""
     traces: list[TraceResponse]
     total: int
     page: int

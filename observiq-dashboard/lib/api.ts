@@ -1,6 +1,7 @@
 import {
-  DailyAnalytics,
   AnalyticsOverview,
+  AnomaliesResponse,
+  DailyAnalytics,
   FeatureAnalytics,
   ModelAnalytics,
   RegisteredTeam,
@@ -75,4 +76,43 @@ export async function getAnalyticsDaily(apiKey: string): Promise<DailyAnalytics[
   })
   if (!res.ok) throw new Error('Failed to fetch daily analytics')
   return res.json()
+}
+
+// ── Anomalies ──
+
+export async function getAnomalies(
+  apiKey: string,
+  resolved = false
+): Promise<AnomaliesResponse> {
+  const res = await fetch(`${BASE}/anomalies?resolved=${resolved}`, {
+    headers: { Authorization: `Bearer ${apiKey}` }
+  })
+  if (!res.ok) throw new Error('Failed to fetch anomalies')
+  return res.json()
+}
+
+/**
+ * Ask the backend to analyze recent traces with Groq.
+ *
+ * Returns as soon as the job is queued — detection runs in the
+ * background, so the caller polls getAnomalies() for the result.
+ */
+export async function analyzeAnomalies(apiKey: string): Promise<void> {
+  const res = await fetch(`${BASE}/anomalies/analyze`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}` }
+  })
+
+  if (res.status === 503) {
+    throw new Error('Anomaly detection is not configured on this server')
+  }
+  if (!res.ok) throw new Error('Failed to start analysis')
+}
+
+export async function resolveAnomaly(apiKey: string, id: string): Promise<void> {
+  const res = await fetch(`${BASE}/anomalies/${id}/resolve`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${apiKey}` }
+  })
+  if (!res.ok) throw new Error('Failed to resolve anomaly')
 }

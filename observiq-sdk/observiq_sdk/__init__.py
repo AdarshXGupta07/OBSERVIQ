@@ -1,4 +1,7 @@
-from observiq_sdk.client import ObservIQ
+"""ObservIQ — observability for LLM calls in production."""
 
-__version__ = "0.1.0"
-__all__ = ["ObservIQ"]
+from observiq_sdk.client import ObservIQ, Span
+from observiq_sdk.pricing import PRICING, calculate_cost
+
+__version__ = "0.2.0"
+__all__ = ["ObservIQ", "Span", "PRICING", "calculate_cost"]

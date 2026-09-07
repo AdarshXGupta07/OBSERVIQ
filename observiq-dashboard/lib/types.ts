@@ -39,6 +39,9 @@ export interface TracesResponse {
 export interface AnalyticsOverview {
   total_calls: number
   avg_latency_ms: number
+  p50_latency_ms: number
+  p95_latency_ms: number
+  p99_latency_ms: number
   total_cost_usd: number
   success_rate: number
   error_count: number
@@ -67,4 +70,23 @@ export interface DailyAnalytics {
   total_cost_usd: number
   avg_latency_ms: number
   error_count: number
+}
+
+export type AnomalySeverity = 'low' | 'medium' | 'high'
+
+/** An issue detected by the backend's LLM analyzer. */
+export interface Anomaly {
+  id: string
+  team_id: string
+  severity: AnomalySeverity
+  title: string
+  description: string
+  affected_trace_ids: string[]
+  resolved: boolean
+  created_at: string
+}
+
+export interface AnomaliesResponse {
+  anomalies: Anomaly[]
+  total: number
 }

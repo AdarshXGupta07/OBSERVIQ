@@ -1,198 +1,389 @@
-import time
+"""
+ObservIQ client — the public surface of the SDK.
+
+Two ways to instrument a call:
+
+    # 1. Wrap the provider's method (zero changes at the call site)
+    traced = oiq.trace(groq.chat.completions.create)
+    response = traced(model="llama-3.3-70b-versatile", messages=[...])
+
+    # 2. Context manager (for calls ObservIQ can't introspect)
+    with oiq.span(model="gpt-4o-mini", feature_name="summary") as span:
+        text = my_custom_call()
+        span.set_output(text)
+"""
+
 import functools
-from typing import Optional
+import logging
+import time
+from typing import Any, Callable, Dict, Optional
+
+from observiq_sdk.pricing import calculate_cost
 from observiq_sdk.sender import TraceSender
+
+logger = logging.getLogger(__name__)
+
+# Prompts and completions are truncated before leaving the host app.
+MAX_TEXT_LENGTH = 1000
+
+DEFAULT_BASE_URL = "http://localhost:8000"
+
+
+class Span:
+    """
+    A manually-recorded trace, yielded by ``ObservIQ.span()``.
+
+    Latency, status and exceptions are captured automatically. Everything
+    else is set on the span by the caller.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        feature_name: Optional[str] = None,
+        user_identifier: Optional[str] = None,
+    ):
+        self.model = model
+        self.feature_name = feature_name
+        self.user_identifier = user_identifier
+
+        self.input: Optional[str] = None
+        self.output: Optional[str] = None
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.cost_usd: Optional[float] = None
+
+        self.status = "success"
+        self.error_message: Optional[str] = None
+        self.latency_ms = 0
+
+    def set_input(self, text: Optional[str]) -> "Span":
+        self.input = _truncate(text)
+        return self
+
+    def set_output(self, text: Optional[str]) -> "Span":
+        self.output = _truncate(text)
+        return self
+
+    def set_tokens(self, prompt_tokens: int = 0, completion_tokens: int = 0) -> "Span":
+        self.prompt_tokens = prompt_tokens or 0
+        self.completion_tokens = completion_tokens or 0
+        return self
+
+    def set_cost(self, cost_usd: float) -> "Span":
+        """Override the computed cost — useful for models ObservIQ doesn't price."""
+        self.cost_usd = cost_usd
+        return self
+
+    def to_payload(self) -> Dict[str, Any]:
+        cost = self.cost_usd
+        if cost is None:
+            cost = calculate_cost(self.model, self.prompt_tokens, self.completion_tokens)
+
+        return {
+            "model": self.model,
+            "input": self.input,
+            "output": self.output,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "latency_ms": self.latency_ms,
+            "cost_usd": cost,
+            "status": self.status,
+            "error_message": self.error_message,
+            "feature_name": self.feature_name,
+            "user_identifier": self.user_identifier,
+        }
+
+
+class _SpanContext:
+    """Context manager returned by ``ObservIQ.span()``."""
+
+    def __init__(self, client: "ObservIQ", span: Span):
+        self._client = client
+        self._span = span
+        self._start = 0.0
+
+    def __enter__(self) -> Span:
+        self._start = time.perf_counter()
+        return self._span
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self._span.latency_ms = int((time.perf_counter() - self._start) * 1000)
+
+        if exc_type is not None:
+            self._span.status = "error"
+            self._span.error_message = str(exc_value)
+
+        if self._client.enabled:
+            self._client.sender.send(self._span.to_payload())
+
+        return False  # never suppress the caller's exception
 
 
 class ObservIQ:
     """
-    ObservIQ SDK — 2 lines mein AI monitoring.
+    ObservIQ client.
 
-    Usage:
         from observiq_sdk import ObservIQ
-        oiq = ObservIQ(api_key="oiq_...")
 
-        # Groq wrap karo
-        response = oiq.trace(groq.chat.completions.create)(
-            model="llama-3.3-70b",
-            messages=[...]
+        oiq = ObservIQ(
+            api_key="oiq_...",
+            base_url="https://your-observiq-api.example.com",
         )
+
+    Traces are queued in memory and sent by a background thread, so
+    instrumenting a call adds no latency to it.
     """
 
     def __init__(
         self,
         api_key: str,
-        base_url: str = "http://localhost:8000",
-        enabled: bool = True
+        base_url: str = DEFAULT_BASE_URL,
+        enabled: bool = True,
+        timeout: float = 5.0,
+        queue_size: int = 1000,
     ):
         """
-        api_key  → ObservIQ ka API key (oiq_...)
-        base_url → ObservIQ server ka URL
-                   Development: http://localhost:8000
-                   Production:  https://api.observiq.com
-        enabled  → False karo toh SDK kuch nahi karega
-                   Testing ke time useful
+        api_key    → your ObservIQ key (starts with ``oiq_``)
+        base_url   → your ObservIQ API. Defaults to a local dev server.
+        enabled    → set False to make every SDK call a no-op (tests, CI)
+        timeout    → per-request network timeout for trace delivery
+        queue_size → in-memory buffer; traces are dropped when it is full
         """
         self.api_key = api_key
         self.base_url = base_url
         self.enabled = enabled
-        self.sender = TraceSender(api_key, base_url)
+        self.sender = TraceSender(
+            api_key,
+            base_url,
+            timeout=timeout,
+            queue_size=queue_size,
+        )
+
+    # ────────────────────────────────
+    # Instrumentation
+    # ────────────────────────────────
 
     def trace(
         self,
-        func,
+        func: Callable,
         feature_name: Optional[str] = None,
-        user_identifier: Optional[str] = None
-    ):
+        user_identifier: Optional[str] = None,
+    ) -> Callable:
         """
-        Kisi bhi AI function ko wrap karo.
+        Wrap a provider's completion method.
 
-        Yeh ek 'decorator factory' hai:
-        - func ko wrap karta hai
-        - Call hone pe timer start karta hai
-        - Response se data nikalta hai
-        - Background mein bhejta hai
-        - Original response return karta hai
+        The wrapper times the call, extracts model/tokens/cost from the
+        response, queues a trace, and returns the response untouched.
+        Exceptions propagate to the caller after being recorded.
         """
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            # SDK disabled hai toh seedha call karo
             if not self.enabled:
                 return func(*args, **kwargs)
 
-            # Timer start
-            start_time = time.time()
-            error_msg = None
+            start = time.perf_counter()
             response = None
             status = "success"
+            error_msg = None
 
             try:
-                # Actual AI call karo
                 response = func(*args, **kwargs)
+                return response
 
-            except Exception as e:
-                # AI call fail hui — error record karo
+            except Exception as exc:
                 status = "error"
-                error_msg = str(e)
-                raise  # Error ko aage bhi jaane do
+                error_msg = str(exc)
+                raise  # the host app's error handling still runs
 
             finally:
-                # Timer stop — chahe success ho ya error
-                latency_ms = int((time.time() - start_time) * 1000)
-
-                # Data extract karo response se
-                trace_data = self._extract_trace_data(
-                    kwargs=kwargs,
-                    response=response,
-                    latency_ms=latency_ms,
-                    status=status,
-                    error_msg=error_msg,
-                    feature_name=feature_name,
-                    user_identifier=user_identifier
-                )
-
-                # Background mein bhejo
-                self.sender.send(trace_data)
-
-            return response
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                try:
+                    payload = self._build_payload(
+                        kwargs=kwargs,
+                        response=response,
+                        latency_ms=latency_ms,
+                        status=status,
+                        error_msg=error_msg,
+                        feature_name=feature_name,
+                        user_identifier=user_identifier,
+                    )
+                    self.sender.send(payload)
+                except Exception as exc:  # noqa: BLE001
+                    # Instrumentation must never mask the wrapped call.
+                    logger.warning("ObservIQ: failed to record trace — %s", exc)
 
         return wrapper
 
-    def _extract_trace_data(
+    def span(
+        self,
+        model: str,
+        feature_name: Optional[str] = None,
+        user_identifier: Optional[str] = None,
+    ) -> _SpanContext:
+        """
+        Record a trace for a call ObservIQ can't introspect automatically.
+
+            with oiq.span(model="gpt-4o-mini", feature_name="summary") as span:
+                span.set_input(prompt)
+                result = my_custom_call(prompt)
+                span.set_output(result)
+        """
+        return _SpanContext(
+            self,
+            Span(
+                model=model,
+                feature_name=feature_name,
+                user_identifier=user_identifier,
+            ),
+        )
+
+    def flush(self, timeout: float = 3.0) -> bool:
+        """
+        Wait for queued traces to be delivered.
+
+        Runs automatically at interpreter exit. Call it explicitly in
+        short-lived processes (scripts, serverless handlers) that may exit
+        before the background worker drains the queue.
+        """
+        return self.sender.flush(timeout)
+
+    # ────────────────────────────────
+    # Response parsing
+    # ────────────────────────────────
+
+    def _build_payload(
         self,
         kwargs: dict,
-        response,
+        response: Any,
         latency_ms: int,
         status: str,
         error_msg: Optional[str],
         feature_name: Optional[str],
-        user_identifier: Optional[str]
-    ) -> dict:
-        """
-        Response object se useful data nikalo.
-        Groq aur OpenAI ka format same hai isliye ek function kaam karta hai.
-        """
+        user_identifier: Optional[str],
+    ) -> Dict[str, Any]:
+        model = kwargs.get("model") or "unknown"
 
-        # Model kaunsa use hua
-        model = kwargs.get("model", "unknown")
-
-        # Input — messages se pehla user message nikalo
-        messages = kwargs.get("messages", [])
-        input_text = None
-        for msg in messages:
-            if msg.get("role") == "user":
-                content = msg.get("content", "")
-                # Sirf pehle 1000 chars — zyada store karna expensive
-                input_text = content[:1000] if content else None
-                break
-
-        # Output, tokens — response se nikalo
-        output_text = None
-        prompt_tokens = 0
-        completion_tokens = 0
-        cost_usd = 0.0
+        span = Span(model, feature_name, user_identifier)
+        span.latency_ms = latency_ms
+        span.status = status
+        span.error_message = error_msg
+        span.set_input(_extract_input(kwargs))
 
         if response is not None:
-            try:
-                # Groq/OpenAI response format
-                if hasattr(response, "choices") and response.choices:
-                    output_text = response.choices[0].message.content
-                    if output_text:
-                        output_text = output_text[:1000]
+            output, prompt_tokens, completion_tokens = _extract_response(response)
+            span.set_output(output)
+            span.set_tokens(prompt_tokens, completion_tokens)
 
-                # Token usage
-                if hasattr(response, "usage") and response.usage:
-                    prompt_tokens = response.usage.prompt_tokens or 0
-                    completion_tokens = response.usage.completion_tokens or 0
+        return span.to_payload()
 
-                    # Cost calculate karo
-                    # Groq llama pricing (approximate)
-                    cost_usd = self._calculate_cost(
-                        model, prompt_tokens, completion_tokens
-                    )
 
-            except Exception:
-                pass  # Data extract na ho toh bhi trace save ho
+# ────────────────────────────────
+# Extraction helpers
+# ────────────────────────────────
 
-        return {
-            "model": model,
-            "input": input_text,
-            "output": output_text,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "latency_ms": latency_ms,
-            "cost_usd": cost_usd,
-            "status": status,
-            "error_message": error_msg,
-            "feature_name": feature_name,
-            "user_identifier": user_identifier,
-        }
+def _truncate(text: Optional[str]) -> Optional[str]:
+    if not text:
+        return None
+    return str(text)[:MAX_TEXT_LENGTH]
 
-    def _calculate_cost(
-        self,
-        model: str,
-        prompt_tokens: int,
-        completion_tokens: int
-    ) -> float:
-        """
-        Token count se cost calculate karo.
-        Pricing per million tokens mein hoti hai.
-        """
 
-        # Groq pricing (per million tokens)
-        pricing = {
-            "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
-            "llama-3.1-8b-instant":    {"input": 0.05, "output": 0.08},
-            "mixtral-8x7b-32768":      {"input": 0.24, "output": 0.24},
-            "gemma2-9b-it":            {"input": 0.20, "output": 0.20},
-        }
+def _extract_input(kwargs: dict) -> Optional[str]:
+    """
+    Pull the prompt out of the request.
 
-        # Model pricing dhundho — nahi mila toh default
-        model_pricing = pricing.get(model, {"input": 0.50, "output": 0.50})
+    Handles the OpenAI/Groq ``messages`` list and Anthropic's separate
+    ``system`` parameter. Returns the last user message, which is the one
+    that actually varies between calls.
+    """
+    messages = kwargs.get("messages") or []
 
-        # Cost = (tokens / 1,000,000) * price_per_million
-        input_cost = (prompt_tokens / 1_000_000) * model_pricing["input"]
-        output_cost = (completion_tokens / 1_000_000) * model_pricing["output"]
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
 
-        return round(input_cost + output_cost, 6)
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        # Anthropic and OpenAI vision send content as a list of blocks.
+        if isinstance(content, list):
+            parts = [
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ]
+            if parts:
+                return " ".join(parts)
+
+    # Fall back to a plain prompt kwarg (legacy completion APIs).
+    prompt = kwargs.get("prompt")
+    return prompt if isinstance(prompt, str) else None
+
+
+def _extract_response(response: Any):
+    """
+    Pull output text and token counts from a provider response.
+
+    Supports OpenAI/Groq (``choices`` + ``usage.prompt_tokens``) and
+    Anthropic (``content`` + ``usage.input_tokens``). Streaming responses
+    are recognised and recorded with latency and status only, since the
+    body is not available without consuming the caller's iterator.
+
+    Returns ``(output_text, prompt_tokens, completion_tokens)``.
+    """
+    # A streaming response is an iterator with no usable body. Consuming it
+    # here would steal the stream from the caller, so record nothing.
+    if _is_stream(response):
+        logger.debug("ObservIQ: streaming response — recording timing only")
+        return None, 0, 0
+
+    output = None
+    prompt_tokens = 0
+    completion_tokens = 0
+
+    try:
+        # OpenAI / Groq / any OpenAI-compatible API
+        choices = getattr(response, "choices", None)
+        if choices:
+            message = getattr(choices[0], "message", None)
+            if message is not None:
+                output = getattr(message, "content", None)
+            else:
+                # Legacy completions API
+                output = getattr(choices[0], "text", None)
+
+        # Anthropic returns a list of content blocks
+        if output is None:
+            blocks = getattr(response, "content", None)
+            if isinstance(blocks, list):
+                output = "".join(
+                    getattr(b, "text", "") or "" for b in blocks
+                ) or None
+
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            # OpenAI/Groq naming, then Anthropic naming
+            prompt_tokens = (
+                getattr(usage, "prompt_tokens", None)
+                or getattr(usage, "input_tokens", None)
+                or 0
+            )
+            completion_tokens = (
+                getattr(usage, "completion_tokens", None)
+                or getattr(usage, "output_tokens", None)
+                or 0
+            )
+
+    except Exception as exc:  # noqa: BLE001
+        # An unrecognised response shape still produces a usable trace.
+        logger.debug("ObservIQ: could not parse response — %s", exc)
+
+    return output, prompt_tokens, completion_tokens
+
+
+def _is_stream(response: Any) -> bool:
+    """A response we must not consume: iterable, but not a parsed body."""
+    if hasattr(response, "choices") or hasattr(response, "usage"):
+        return False
+    return hasattr(response, "__next__") or hasattr(response, "__stream__")

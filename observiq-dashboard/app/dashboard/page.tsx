@@ -168,7 +168,7 @@ export default function OverviewPage() {
         </div>
       </div>
 
-      <div className="mb-8 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="mb-8 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
         <StatsCard
           label="Total AI Calls"
           value={stats?.total_calls?.toLocaleString() || '0'}
@@ -178,6 +178,14 @@ export default function OverviewPage() {
         <StatsCard
           label="Avg Latency"
           value={stats ? `${stats.avg_latency_ms}ms` : '-'}
+          icon={Clock}
+          accentColor="yellow"
+        />
+        {/* p95 sits next to the mean on purpose — the average hides the
+            tail that users actually feel. */}
+        <StatsCard
+          label="p95 Latency"
+          value={stats ? `${stats.p95_latency_ms}ms` : '-'}
           icon={Clock}
           accentColor="yellow"
         />

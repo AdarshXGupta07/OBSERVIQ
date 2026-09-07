@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
+
 from app.database import supabase
 from app.models.schemas import TraceCreate, TraceResponse, TracesListResponse
 from app.utils.auth import get_current_team
@@ -6,26 +7,20 @@ from app.utils.auth import get_current_team
 router = APIRouter(prefix="/traces", tags=["Traces"])
 
 
-@router.post("", response_model=TraceResponse)
+@router.post("", response_model=TraceResponse, status_code=201)
 async def create_trace(
     data: TraceCreate,
-    team: dict = Depends(get_current_team)  # ← Dependency inject hoti hai
+    team: dict = Depends(get_current_team),
 ):
     """
-    Ek AI call ka trace save karo.
+    Record one AI call.
 
-    Depends(get_current_team) matlab:
-    1. Pehle API key verify karo
-    2. Team info nikalo
-    3. Phir is function ka code chalo
-
-    Agar key galat hai → automatically 401 return hoga
-    Agar key sahi hai → team dict milega
+    The team is resolved from the API key by the dependency, so a client
+    can only ever write traces belonging to itself — team_id is never
+    taken from the request body.
     """
-
-    # Supabase mein insert karo
     result = supabase.table("traces").insert({
-        "team_id": team["id"],      # ← Kis company ka trace hai
+        "team_id": team["id"],
         "model": data.model,
         "input": data.input,
         "output": data.output,
@@ -40,82 +35,69 @@ async def create_trace(
     }).execute()
 
     if not result.data:
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to save trace"
-        )
+        raise HTTPException(status_code=500, detail="Failed to save trace")
 
     return result.data[0]
 
 
 @router.get("", response_model=TracesListResponse)
 async def get_traces(
-    page: int = 1,
-    limit: int = 20,
-    team: dict = Depends(get_current_team)
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    team: dict = Depends(get_current_team),
 ):
     """
-    Apni team ke saare traces dekho.
-    Pagination support hai — ek baar mein 20 traces.
+    This team's traces, newest first.
 
-    Kyun pagination?
-    1 million traces ek saath load karna
-    browser crash kar dega. 20-20 load karo.
+    `limit` is capped at 100: without a ceiling a client could ask for
+    the entire table in one request and take the API down with it.
     """
-
-    # Offset calculate karo
-    # Page 1 → offset 0 (0 se 20)
-    # Page 2 → offset 20 (20 se 40)
     offset = (page - 1) * limit
 
-    # Traces fetch karo — sirf apni team ki
-    result = supabase.table("traces") \
-        .select("*") \
-        .eq("team_id", team["id"]) \
-        .order("created_at", desc=True) \
-        .range(offset, offset + limit - 1) \
+    result = (
+        supabase.table("traces")
+        .select("*")
+        .eq("team_id", team["id"])
+        .order("created_at", desc=True)
+        .range(offset, offset + limit - 1)
         .execute()
+    )
 
-    # Total count fetch karo
-    count_result = supabase.table("traces") \
-        .select("id", count="exact") \
-        .eq("team_id", team["id"]) \
+    count_result = (
+        supabase.table("traces")
+        .select("id", count="exact")
+        .eq("team_id", team["id"])
         .execute()
-
-    total = count_result.count or 0
+    )
 
     return TracesListResponse(
         traces=result.data,
-        total=total,
+        total=count_result.count or 0,
         page=page,
-        limit=limit
+        limit=limit,
     )
 
 
 @router.get("/{trace_id}", response_model=TraceResponse)
 async def get_single_trace(
     trace_id: str,
-    team: dict = Depends(get_current_team)
+    team: dict = Depends(get_current_team),
 ):
     """
-    Ek specific trace ki poori detail dekho.
+    One trace in full.
 
-    team_id check kyun?
-    Agar Doctor App trace_id guess karke
-    ChatBot Inc ka trace dekhe — security breach hoga.
-    Isliye team_id bhi check karte hain.
+    Filtered on team_id as well as id — without it, guessing a UUID would
+    expose another tenant's prompts and completions.
     """
-
-    result = supabase.table("traces") \
-        .select("*") \
-        .eq("id", trace_id) \
-        .eq("team_id", team["id"]) \
+    result = (
+        supabase.table("traces")
+        .select("*")
+        .eq("id", trace_id)
+        .eq("team_id", team["id"])
         .execute()
+    )
 
     if not result.data:
-        raise HTTPException(
-            status_code=404,
-            detail="Trace not found"
-        )
+        raise HTTPException(status_code=404, detail="Trace not found")
 
     return result.data[0]

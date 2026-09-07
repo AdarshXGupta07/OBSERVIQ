@@ -1,207 +1,162 @@
-from fastapi import APIRouter, Depends
-from app.database import supabase
-from app.utils.auth import get_current_team
+"""
+Aggregate views over a team's traces.
+
+Aggregation happens in Python rather than SQL because Supabase's REST API
+offers limited grouping. Rows are read through `fetch_all`, which pages
+past the 1000-row response cap — a single .select() would silently
+under-report every metric for any team past that size.
+"""
+
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends
+
+from app.utils.auth import get_current_team
+from app.utils.queries import fetch_all
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
 
 
+def _percentile(sorted_values: list, pct: float) -> int:
+    """
+    Nearest-rank percentile. `sorted_values` must already be sorted.
+
+    Averages hide the tail: a p99 of 8s next to a 400ms mean is the
+    difference between "fine" and "1% of users are timing out".
+    """
+    if not sorted_values:
+        return 0
+
+    rank = max(1, int(round(pct / 100 * len(sorted_values))))
+    return int(sorted_values[min(rank, len(sorted_values)) - 1])
+
+
+def _summarize(traces: list) -> dict:
+    """Shared roll-up for a bucket of traces."""
+    calls = len(traces)
+    if not calls:
+        return {
+            "call_count": 0,
+            "avg_latency_ms": 0,
+            "total_cost_usd": 0.0,
+            "success_rate": 0.0,
+        }
+
+    latencies = [t["latency_ms"] or 0 for t in traces]
+    successes = sum(1 for t in traces if t["status"] == "success")
+
+    return {
+        "call_count": calls,
+        "avg_latency_ms": round(sum(latencies) / calls),
+        "total_cost_usd": round(sum(float(t["cost_usd"] or 0) for t in traces), 6),
+        "success_rate": round((successes / calls) * 100, 1),
+    }
+
+
 @router.get("/overview")
 async def get_overview(team: dict = Depends(get_current_team)):
-    """
-    Overall stats — dashboard ke top cards ke liye.
-    Saare traces fetch karo aur Python mein calculate karo.
-
-    Kyun Python mein calculate?
-    Supabase REST API mein complex aggregation limited hai.
-    Python mein karo — simple, readable, debuggable.
-    """
-    result = supabase.table("traces") \
-        .select("latency_ms, cost_usd, status") \
-        .eq("team_id", team["id"]) \
-        .execute()
-
-    traces = result.data
+    """Headline stats for the dashboard, including latency percentiles."""
+    traces = fetch_all("traces", "latency_ms, cost_usd, status", team["id"])
 
     if not traces:
         return {
             "total_calls": 0,
             "avg_latency_ms": 0,
+            "p50_latency_ms": 0,
+            "p95_latency_ms": 0,
+            "p99_latency_ms": 0,
             "total_cost_usd": 0.0,
             "success_rate": 0.0,
-            "error_count": 0
+            "error_count": 0,
         }
 
     total = len(traces)
-    avg_latency = sum(t["latency_ms"] or 0 for t in traces) / total
-    total_cost = sum(float(t["cost_usd"] or 0) for t in traces)
-    success_count = sum(1 for t in traces if t["status"] == "success")
+    latencies = sorted(t["latency_ms"] or 0 for t in traces)
+    successes = sum(1 for t in traces if t["status"] == "success")
 
     return {
         "total_calls": total,
-        "avg_latency_ms": round(avg_latency),
-        "total_cost_usd": round(total_cost, 6),
-        "success_rate": round((success_count / total) * 100, 1),
-        "error_count": total - success_count
+        "avg_latency_ms": round(sum(latencies) / total),
+        "p50_latency_ms": _percentile(latencies, 50),
+        "p95_latency_ms": _percentile(latencies, 95),
+        "p99_latency_ms": _percentile(latencies, 99),
+        "total_cost_usd": round(sum(float(t["cost_usd"] or 0) for t in traces), 6),
+        "success_rate": round((successes / total) * 100, 1),
+        "error_count": total - successes,
     }
 
 
 @router.get("/by-model")
 async def get_by_model(team: dict = Depends(get_current_team)):
-    """
-    Har model ka breakdown.
-    "llama-3.3-70b ne 500 calls kiye, avg 340ms, $1.20 kharcha"
+    """Per-model breakdown, most-used first."""
+    traces = fetch_all("traces", "model, latency_ms, cost_usd, status", team["id"])
 
-    defaultdict kyun?
-    Har model ke liye automatically empty dict bana deta hai.
-    Bina check kiye data[model]["calls"] += 1 kam karta hai.
-    """
-    result = supabase.table("traces") \
-        .select("model, latency_ms, cost_usd, status") \
-        .eq("team_id", team["id"]) \
-        .execute()
-
-    traces = result.data
-
-    model_data = defaultdict(lambda: {
-        "calls": 0,
-        "latency_sum": 0,
-        "cost_sum": 0.0,
-        "success": 0
-    })
-
+    buckets = defaultdict(list)
     for t in traces:
-        m = t["model"] or "unknown"
-        model_data[m]["calls"] += 1
-        model_data[m]["latency_sum"] += t["latency_ms"] or 0
-        model_data[m]["cost_sum"] += float(t["cost_usd"] or 0)
-        if t["status"] == "success":
-            model_data[m]["success"] += 1
+        buckets[t["model"] or "unknown"].append(t)
 
-    result_list = []
-    for model, data in model_data.items():
-        calls = data["calls"]
-        result_list.append({
-            "model": model,
-            "call_count": calls,
-            "avg_latency_ms": round(data["latency_sum"] / calls) if calls else 0,
-            "total_cost_usd": round(data["cost_sum"], 6),
-            "success_rate": round((data["success"] / calls) * 100, 1) if calls else 0
-        })
-
-    # Sabse zyada use hone wale model pehle
-    return sorted(result_list, key=lambda x: x["call_count"], reverse=True)
+    rows = [{"model": model, **_summarize(group)} for model, group in buckets.items()]
+    return sorted(rows, key=lambda r: r["call_count"], reverse=True)
 
 
 @router.get("/by-feature")
 async def get_by_feature(team: dict = Depends(get_current_team)):
     """
-    Feature-wise cost breakdown.
-    "medical_advice feature ne aaj $1.80 kharcha kiya"
+    Per-feature breakdown, most expensive first.
 
-    feature_name None ho sakta hai — isliye 'unknown' fallback
+    This is the view that answers "which feature is burning the budget",
+    so it sorts by cost rather than call count.
     """
-    result = supabase.table("traces") \
-        .select("feature_name, latency_ms, cost_usd, status") \
-        .eq("team_id", team["id"]) \
-        .execute()
+    traces = fetch_all("traces", "feature_name, latency_ms, cost_usd, status", team["id"])
 
-    traces = result.data
-
-    feature_data = defaultdict(lambda: {
-        "calls": 0,
-        "latency_sum": 0,
-        "cost_sum": 0.0,
-        "success": 0
-    })
-
+    buckets = defaultdict(list)
     for t in traces:
-        feature = t["feature_name"] or "unknown"
-        feature_data[feature]["calls"] += 1
-        feature_data[feature]["latency_sum"] += t["latency_ms"] or 0
-        feature_data[feature]["cost_sum"] += float(t["cost_usd"] or 0)
-        if t["status"] == "success":
-            feature_data[feature]["success"] += 1
+        buckets[t["feature_name"] or "unknown"].append(t)
 
-    result_list = []
-    for feature, data in feature_data.items():
-        calls = data["calls"]
-        result_list.append({
-            "feature_name": feature,
-            "call_count": calls,
-            "avg_latency_ms": round(data["latency_sum"] / calls) if calls else 0,
-            "total_cost_usd": round(data["cost_sum"], 6),
-            "success_rate": round((data["success"] / calls) * 100, 1) if calls else 0
-        })
-
-    return sorted(result_list, key=lambda x: x["total_cost_usd"], reverse=True)
+    rows = [
+        {"feature_name": feature, **_summarize(group)}
+        for feature, group in buckets.items()
+    ]
+    return sorted(rows, key=lambda r: r["total_cost_usd"], reverse=True)
 
 
 @router.get("/daily")
 async def get_daily(team: dict = Depends(get_current_team)):
     """
-    Last 7 days ka daily trend.
-    "Is hafte Monday pe 340 calls, Tuesday pe 120 calls..."
+    Last 7 days of usage.
 
-    Kyun 7 days?
-    Weekly pattern dikhta hai — weekdays vs weekends.
-    Company decide kar sakti hai ki AI usage pattern sahi hai ya nahi.
-
-    Empty days bhi include karte hain (0 calls wale din bhi dikhte hain).
-    Warna graph mein gaps aate hain.
+    Days with no traffic are returned as zero rows rather than omitted,
+    so the chart shows a continuous line instead of collapsing gaps.
     """
-    seven_days_ago = (
-        datetime.now(timezone.utc) - timedelta(days=7)
-    ).isoformat()
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=7)).isoformat()
 
-    result = supabase.table("traces") \
-        .select("created_at, cost_usd, latency_ms, status") \
-        .eq("team_id", team["id"]) \
-        .gte("created_at", seven_days_ago) \
-        .execute()
+    traces = fetch_all(
+        "traces",
+        "created_at, cost_usd, latency_ms, status",
+        team["id"],
+        since=since,
+    )
 
-    traces = result.data
-
-    daily_data = defaultdict(lambda: {
-        "calls": 0,
-        "cost_sum": 0.0,
-        "latency_sum": 0,
-        "errors": 0
-    })
-
+    by_date = defaultdict(list)
     for t in traces:
-        # "2026-06-25T14:32:01Z" → "2026-06-25"
-        date = t["created_at"][:10]
-        daily_data[date]["calls"] += 1
-        daily_data[date]["cost_sum"] += float(t["cost_usd"] or 0)
-        daily_data[date]["latency_sum"] += t["latency_ms"] or 0
-        if t["status"] != "success":
-            daily_data[date]["errors"] += 1
+        by_date[t["created_at"][:10]].append(t)
 
-    # Last 7 days — aaj se 6 din pehle tak
-    result_list = []
-    for i in range(6, -1, -1):
-        date = (
-            datetime.now(timezone.utc) - timedelta(days=i)
-        ).strftime("%Y-%m-%d")
+    rows = []
+    for days_ago in range(6, -1, -1):
+        day = now - timedelta(days=days_ago)
+        key = day.strftime("%Y-%m-%d")
+        group = by_date.get(key, [])
+        summary = _summarize(group)
 
-        data = daily_data.get(date, {
-            "calls": 0, "cost_sum": 0.0, "latency_sum": 0, "errors": 0
+        rows.append({
+            "date": key,
+            "label": day.strftime("%b %d"),
+            "call_count": summary["call_count"],
+            "total_cost_usd": summary["total_cost_usd"],
+            "avg_latency_ms": summary["avg_latency_ms"],
+            "error_count": sum(1 for t in group if t["status"] != "success"),
         })
 
-        result_list.append({
-            "date": date,
-            # Short format for chart label: "Jun 25"
-            "label": (
-                datetime.now(timezone.utc) - timedelta(days=i)
-            ).strftime("%b %d"),
-            "call_count": data["calls"],
-            "total_cost_usd": round(data["cost_sum"], 6),
-            "avg_latency_ms": round(
-                data["latency_sum"] / data["calls"]
-            ) if data["calls"] else 0,
-            "error_count": data["errors"]
-        })
-
-    return result_list
+    return rows

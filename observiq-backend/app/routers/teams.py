@@ -9,7 +9,8 @@ router = APIRouter(prefix="/teams", tags=["Teams"])
 
 @router.post("/register", response_model=TeamRegisterResponse)
 async def register_team(data: TeamRegister):
-    # Duplicate email check
+    # One team per email — the DB has a unique constraint, but checking
+    # here returns a useful 400 instead of a raw integrity error.
     existing = supabase.table("teams") \
         .select("id") \
         .eq("email", data.email) \
@@ -53,11 +54,7 @@ async def register_team(data: TeamRegister):
 
 @router.get("/me", response_model=TeamInfo)
 async def get_my_team(team: dict = Depends(get_current_team)):
-    """
-    Day 1 mein manually auth code likha tha.
-    Ab Depends(get_current_team) se ho jaata hai.
-    Clean aur simple.
-    """
+    """Return the calling team, resolved from the API key."""
     return TeamInfo(
         id=team["id"],
         name=team["name"],
