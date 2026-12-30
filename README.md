@@ -15,7 +15,7 @@ Three pieces:
 | [`observiq-backend/`](observiq-backend) | FastAPI + Supabase — ingestion, multi-tenant API-key auth, analytics, LLM anomaly detection |
 | [`observiq-dashboard/`](observiq-dashboard) | Next.js 14 — live traces, cost and latency breakdowns, anomalies |
 
-**[Documentation →](https://observiq-docs.netlify.app)**
+**[Dashboard →](https://observ-iq.netlify.app)** · **[Documentation →](https://observiq-docs.netlify.app)**
 
 ---
 
