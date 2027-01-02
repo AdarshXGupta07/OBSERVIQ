@@ -96,10 +96,10 @@ export default function Home() {
           <div className="rounded-lg border border-border bg-card p-5 shadow-2xl">
             <div className="mb-5 flex items-center justify-between border-b border-border pb-4">
               <div>
-                <p className="text-sm font-semibold text-ivory">Live dashboard preview</p>
+                <p className="text-sm font-semibold text-ivory">Dashboard preview</p>
                 <p className="mt-1 text-xs text-muted">Usage, quality, and cost in one view</p>
               </div>
-              <div className="rounded-full border border-border px-3 py-1 text-xs text-soft">Live</div>
+              <div className="rounded-full border border-border px-3 py-1 text-xs text-soft">Sample data</div>
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               {[
@@ -174,10 +174,14 @@ export default function Home() {
                 SDK usage pattern
               </div>
               <pre className="overflow-x-auto rounded-lg border border-border bg-card p-4 text-xs leading-6 text-soft">
-{`client = ObservIQ(api_key="oiq_...")
+{`from observiq_sdk import ObservIQ
 
-with client.trace(model="gpt-4o-mini", feature_name="support-summary"):
-    response = call_your_ai_model()`}
+oiq = ObservIQ(api_key="oiq_...", base_url="https://your-observiq-api")
+
+with oiq.span(model="my-finetune", feature_name="invoice-parser") as span:
+    span.set_input(prompt)
+    result = call_your_model(prompt)
+    span.set_output(result)`}
               </pre>
             </div>
           </div>
